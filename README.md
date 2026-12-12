@@ -16,4 +16,4 @@ Análise inferencial dos determinantes socioeconômicos e geográficos da inform
 ## Estrutura e Reprodutibilidade
 
 * **Python (`sidrapy`, `pandas`):** Notebook de extração, filtragem e consolidação da base `.csv` via API do SIDRA.
-* **R (`mgcv`, `spdep`):** Scripts para ajuste dos modelos, testes espaciais ($I$ de Moran e LISA), diagnóstico de resíduos, VIF e validação cruzada.
+* **R (`mgcv`, `spdep`):** Códigos para ajuste dos modelos, testes espaciais ($I$ de Moran e LISA), diagnóstico de resíduos, VIF e validação cruzada.
