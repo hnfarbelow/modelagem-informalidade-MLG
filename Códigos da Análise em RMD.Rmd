@@ -1,0 +1,1079 @@
+---
+title: "Regressão Beta com Componentes Geográficos"
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    code_folding: show
+---
+
+```{r pacotes, include=FALSE}
+#pacotes necessários
+pacotes <- c("betareg", "mgcv", "spdep", "sf")
+
+for (pkg in pacotes) {
+  if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg)
+  library(pkg, character.only = TRUE)
+}
+```
+
+```{r dados-modelo-base, message=FALSE, warning=FALSE}
+#dados
+dados <- read.csv("Dados_IBGE_Completos.csv")
+dados$log_ocupados <- log(dados$Total_Ocupados)
+
+#Modelo Beta de referência com precisão variável
+m_base <- betareg(
+  Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio | log_ocupados,
+  data = dados,
+  link = "logit"
+)
+```
+
+# 7 Aplicação dos Modelos aos Dados
+
+```{r rd-ajuste, message=FALSE, warning=FALSE}
+library(betareg)
+if (!requireNamespace("statmod", quietly = TRUE)) install.packages("statmod")
+library(statmod)
+
+#Quase-Binomial (com peso n_i)
+m_qbin <- glm(
+  Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio,
+  family  = quasibinomial(link = "logit"),
+  weights = Total_Ocupados,
+  data    = dados
+)
+
+#Beta com phi constante
+m_beta_c <- betareg(
+  Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio,
+  data = dados,
+  link = "logit"
+)
+
+#Beta com phi variável (= Modelo de Referência)
+m_beta_v <- m_base
+```
+
+```{r rd-criterios, message=FALSE, warning=FALSE}
+#tabela comparativa
+tab_criterios <- data.frame(
+  Modelo = c("1. Quase-Binomial", "2. Beta (φ constante)", "3. Beta (φ variável)"),
+  AIC = c(AIC(m_qbin), AIC(m_beta_c), AIC(m_beta_v)),
+  BIC = c(BIC(m_qbin), BIC(m_beta_c), BIC(m_beta_v)),
+  Deviance = c(
+    deviance(m_qbin),
+    sum(residuals(m_beta_c, type = "deviance")^2),
+    sum(residuals(m_beta_v, type = "deviance")^2)
+  )
+)
+knitr::kable(tab_criterios, digits = 2,
+             caption = "Critérios de seleção e deviance (AIC e BIC não são definidos para a Quase-Binomial).")
+```
+
+## 7.1 Estudo dos Resíduos
+
+```{r rd-residuos, message=FALSE, warning=FALSE}
+#Pearson padronizado e quantílico de cada modelo
+rp_qb <- residuals(m_qbin,   type = "pearson") / sqrt(1 - hatvalues(m_qbin))
+rp_bc <- residuals(m_beta_c, type = "pearson") / sqrt(1 - hatvalues(m_beta_c))
+rp_bv <- residuals(m_beta_v, type = "pearson") / sqrt(1 - hatvalues(m_beta_v))
+
+rq_qb <- statmod::qresid(m_qbin)
+rq_bc <- residuals(m_beta_c, type = "quantile")
+rq_bv <- residuals(m_beta_v, type = "quantile")
+
+mu_qb <- predict(m_qbin,   type = "response")
+mu_bc <- predict(m_beta_c, type = "response")
+mu_bv <- predict(m_beta_v, type = "response")
+```
+
+```{r rd-pearson-graficos, message=FALSE, warning=FALSE, fig.width=12, fig.height=4.5, fig.align="center"}
+#Função auxiliar para dispersão dos resíduos de Pearson
+plot_pearson <- function(mu, r, titulo, cor) {
+  plot(mu, r, pch = 20, col = cor,
+       xlab = expression(Hat(mu)), ylab = "Resíduo Pearson Padronizado",
+       main = titulo, ylim = c(-6, 6))
+  abline(h = 0, col = "black", lwd = 1.5)
+  abline(h = c(-2, 2), col = "orange", lty = 2, lwd = 1.5)
+  abline(h = c(-3, 3), col = "red", lty = 3, lwd = 1.5)
+}
+
+#gráficos lado a lado
+par(mfrow = c(1, 3), mar = c(4.5, 4.5, 3, 1))
+plot_pearson(mu_qb, rp_qb, "1. Quase-Binomial",   rgb(0.1, 0.1, 0.8, 0.3))
+plot_pearson(mu_bc, rp_bc, "2. Beta (phi const.)", rgb(0.8, 0.1, 0.1, 0.3))
+plot_pearson(mu_bv, rp_bv, "3. Beta (phi var.)",   rgb(0.1, 0.6, 0.1, 0.3))
+par(mfrow = c(1, 1))
+```
+
+```{r rd-pearson-tabela, message=FALSE, warning=FALSE}
+#Conta observações fora de [-2, 2] e outliers (|r| > 3)
+lista_pearson <- list(
+  "Quase-Binomial"    = rp_qb,
+  "Beta (φ constante)" = rp_bc,
+  "Beta (φ variável)"  = rp_bv
+)
+
+tab_fora_pearson <- do.call(rbind, lapply(names(lista_pearson), function(nm) {
+  r <- lista_pearson[[nm]]
+  data.frame(
+    Modelo               = nm,
+    `Fora de [-2, 2]`    = sprintf("%d (%.2f%%)", sum(abs(r) > 2), 100 * mean(abs(r) > 2)),
+    `Outliers (|r| > 3)` = sprintf("%d (%.2f%%)", sum(abs(r) > 3), 100 * mean(abs(r) > 3)),
+    check.names = FALSE
+  )
+}))
+knitr::kable(tab_fora_pearson,
+             caption = "Municípios fora dos limites de referência (resíduos de Pearson padronizados).")
+```
+
+```{r rd-quantilicos, message=FALSE, warning=FALSE, fig.width=12, fig.height=4.5, fig.align="center"}
+
+#Função para testar normalidade via Shapiro-Wilk ou KS
+testar_normalidade <- function(residuos) {
+  r <- na.omit(residuos)
+  n_r <- length(r)
+
+  if (n_r <= 5000) {
+    teste  <- shapiro.test(r)
+    metodo <- "Shapiro-Wilk"
+  } else {
+    teste  <- ks.test(r, "pnorm", mean = mean(r), sd = sd(r))
+    metodo <- "KS"
+  }
+  list(metodo = metodo, p.value = teste$p.value, n = n_r)
+}
+
+#QQ-plots e tabela de resultados dos testes de normalidade
+lista_quant <- list(
+  "Quase-Binomial"    = rq_qb,
+  "Beta (φ constante)" = rq_bc,
+  "Beta (φ variável)"  = rq_bv
+)
+cores_qq <- c("blue", "red", "darkgreen")
+tab_norm <- data.frame()
+
+par(mfrow = c(1, 3), mar = c(4.5, 4.5, 3, 1))
+for (idx_mod in seq_along(lista_quant)) {
+  nm  <- names(lista_quant)[idx_mod]
+  r_q <- lista_quant[[nm]]
+  res_test <- testar_normalidade(r_q)
+
+  qqnorm(r_q, main = paste0(idx_mod, ". ", nm), pch = 20,
+         col = adjustcolor(cores_qq[idx_mod], alpha.f = 0.3),
+         xlab = "Quantis Teóricos N(0,1)", ylab = "Quantis Amostrais")
+  qqline(r_q, col = "black", lwd = 2)
+
+  p_txt <- if (res_test$p.value < 0.0001) "p < 0.0001" else sprintf("p = %.4f", res_test$p.value)
+  legend("topleft", legend = paste0(res_test$metodo, ":\n", p_txt),
+         bty = "n", cex = 0.95, text.font = 2)
+
+  tab_norm <- rbind(tab_norm, data.frame(
+    Modelo    = nm,
+    Teste     = res_test$metodo,
+    N         = res_test$n,
+    `p-valor` = format.pval(res_test$p.value, digits = 4, eps = 1e-4),
+    Decisão   = if (res_test$p.value < 0.05) "Rejeita H0" else "Não rejeita H0",
+    check.names = FALSE
+  ))
+}
+par(mfrow = c(1, 1))
+
+knitr::kable(tab_norm, caption = "Normalidade dos resíduos quantílicos (α = 0,05).")
+```
+
+# 8 Modelo de Referência
+
+## 8.1 Alavancagem, Influência e Sensibilidade
+
+```{r rd-influencia, message=FALSE, warning=FALSE}
+#alavancagem e distância de Cook
+h_ref    <- hatvalues(m_beta_v)
+cook_ref <- cooks.distance(m_beta_v)
+
+#limiares de corte e pontos extremos
+n_obs <- nobs(m_beta_v)
+p_par <- length(coef(m_beta_v))
+
+lim_h    <- 3 * p_par / n_obs
+lim_cook <- 4 / n_obs
+
+idx_h        <- which(h_ref > lim_h)
+idx_cook     <- which(cook_ref > lim_cook)
+idx_extremos <- union(idx_h, idx_cook)
+
+#resumo
+cat(sprintf("Alavancagem (h_ii > %.5f): %d municípios (%.2f%%) | Máx: %.5f\n",
+            lim_h, length(idx_h), 100 * length(idx_h) / n_obs, max(h_ref)))
+cat(sprintf("Distância de Cook (D_i > %.5f): %d municípios (%.2f%%) | Máx: %.5f\n",
+            lim_cook, length(idx_cook), 100 * length(idx_cook) / n_obs, max(cook_ref)))
+cat(sprintf("Total de observações extremas únicas removidas: %d (%.2f%%)\n\n",
+            length(idx_extremos), 100 * length(idx_extremos) / n_obs))
+
+top_cook <- order(cook_ref, decreasing = TRUE)[1:5]
+print(cbind(dados[top_cook, ], h_ii = round(h_ref[top_cook], 5), Cook = round(cook_ref[top_cook], 5)))
+```
+
+```{r rd-sensibilidade, message=FALSE, warning=FALSE}
+#Reajusta o modelo sem os pontos extremos
+m_robusto <- betareg(
+  Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio | log_ocupados,
+  data = dados[setdiff(seq_len(nrow(dados)), idx_extremos), ],
+  link = "logit",
+  link.phi = "log"
+)
+
+#Compara coeficientes e razões de chance (OR) antes e depois da remoção
+beta_orig <- coef(m_beta_v)
+beta_rob  <- coef(m_robusto)
+diff_abs  <- abs(beta_rob - beta_orig)
+var_pct_sens <- 100 * diff_abs / abs(beta_orig)
+
+#incremento usado para o OR: R$ 1.000 na renda, 1 unidade nas demais (NA = não se aplica)
+escalas <- c(NA, 1000, 1, 1, NA, NA)
+
+tab_sensibilidade <- data.frame(
+  Parametro         = names(beta_orig),
+  Beta_Completo     = beta_orig,
+  Beta_Sem_Extremos = beta_rob,
+  Diff_Abs          = diff_abs,
+  Var_Pct           = var_pct_sens,
+  OR_Completo       = exp(beta_orig * escalas),
+  OR_Sem_Extremos   = exp(beta_rob * escalas),
+  row.names = NULL
+)
+knitr::kable(tab_sensibilidade, digits = c(0, 5, 5, 5, 2, 3, 3),
+             caption = "Estimativas com e sem os municípios extremos (alavancagem ou Cook).")
+```
+
+```{r rd-renda-removidos, message=FALSE, warning=FALSE}
+#Compara a renda média entre municípios removidos e mantidos
+renda_removidos <- mean(dados$Renda_Media_Mensal[idx_extremos])
+renda_mantidos  <- mean(dados$Renda_Media_Mensal[-idx_extremos])
+dif_renda_pct   <- 100 * (renda_removidos - renda_mantidos) / renda_mantidos
+
+cat(sprintf("Renda média (removidos): R$ %.2f\nRenda média (mantidos):  R$ %.2f\nDiferença percentual:    %+.2f%%\n",
+            renda_removidos, renda_mantidos, dif_renda_pct))
+```
+
+# 9 Estudo Espacial
+
+```{r moran-referencia, message=FALSE, warning=FALSE}
+#Cria matriz de vizinhança KNN (k = 5) e calcula I de Moran global
+coordenadas <- cbind(dados$longitude, dados$latitude)
+vizinhos_knn <- knn2nb(knearneigh(coordenadas, k = 5))
+pesos_espaciais <- nb2listw(vizinhos_knn, style = "W")
+
+res_base <- residuals(m_base, type = "pearson")
+
+moran_result <- moran.test(res_base, pesos_espaciais)
+print(moran_result)
+```
+
+```{r lisa, message=FALSE, warning=FALSE, fig.width = 9, fig.height = 7, fig.align="center"}
+#Calcula I de Moran local (LISA) e clusters significativos
+z <- as.numeric(scale(res_base))
+wz <- lag.listw(pesos_espaciais, z)
+lisa <- localmoran(z, pesos_espaciais)
+
+p_val <- lisa[, 5]
+cluster <- rep("Sem padrão regional", length(z))
+cluster[p_val < 0.05 & z > 0 & wz > 0] <- "Subestimado"
+cluster[p_val < 0.05 & z < 0 & wz < 0] <- "Superestimado"
+
+#plota o mapa
+mapa_pontos <- st_as_sf(dados, coords = c("longitude", "latitude"), crs = 4674)
+mapa_pontos$cluster <- factor(
+  cluster,
+  levels = c("Subestimado", "Superestimado", "Sem padrão regional")
+)
+
+cores <- c("#d7191c", "#2c7bb6", "gray85")
+
+plot(
+  mapa_pontos["cluster"],
+  pch = 20, cex = 0.75,
+  pal = cores,
+  main = "Padrão Espacial dos Erros no Modelo de Referência",
+  key.pos = 1, key.length = 0.7
+)
+```
+
+# 10 Modelagem da Estrutura Geográfica
+
+## 10.1 Modelo com Dummies de Macrorregião
+
+```{r modelo-dummies, message=FALSE, warning=FALSE}
+#dummies das macrorregiões
+m_dummies <- betareg(
+  Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio + factor(Regiao) | log_ocupados,
+  data = dados,
+  link = "logit"
+)
+
+print(summary(m_dummies))
+```
+
+## 10.2 Modelos Aditivos Generalizados Espaciais (GAM)
+
+### 10.2.1 Estimação dos Parâmetros e Seleção de Suavização via REML
+
+```{r modelo-gam, message=FALSE, warning=FALSE}
+#GAM Beta via REML
+#K=50
+m_gam <- gam(
+  Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio + s(longitude, latitude, k = 50),
+  family = betar(link = "logit"),
+  data = dados,
+  method = "REML"
+)
+
+print(summary(m_gam))
+```
+
+### 10.2.2 Sensibilidade à Dimensão da Base (K) da Superfície Espacial
+
+```{r comparacao-k, message=FALSE, warning=FALSE, fig.align="center"}
+library(mgcv)
+library(spdep)
+library(plotly)
+
+#matriz de pesos espaciais
+coords <- cbind(dados$longitude, dados$latitude)
+knn    <- knearneigh(coords, k = 5)
+nb     <- knn2nb(knn)
+lw     <- nb2listw(nb, style = "W")
+
+#Configurações do plot
+lon_seq <- seq(min(dados$longitude), max(dados$longitude), length.out = 80)
+lat_seq <- seq(min(dados$latitude), max(dados$latitude), length.out = 80)
+grid <- expand.grid(longitude = lon_seq, latitude = lat_seq)
+
+grid$Renda_Media_Mensal <- median(dados$Renda_Media_Mensal, na.rm = TRUE)
+grid$Idade_Mediana      <- median(dados$Idade_Mediana, na.rm = TRUE)
+grid$Anos_Estudo_Medio  <- median(dados$Anos_Estudo_Medio, na.rm = TRUE)
+
+dist_grade <- apply(grid[, c("longitude", "latitude")], 1, function(pt) {
+  min((dados$longitude - pt[1])^2 + (dados$latitude - pt[2])^2)
+})
+mascara_fora <- sqrt(dist_grade) > 2
+
+#Ajusta GAMs para diferentes valores de K e calcula edf, Moran e superfície
+valores_k <- c(10, 25, 50, 150)
+resultados <- list()
+z_max_global <- 0
+
+for (i in seq_along(valores_k)) {
+  k_atual <- valores_k[i]
+
+  m_temp <- gam(
+    Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio +
+      s(longitude, latitude, k = k_atual),
+    family = betar(link = "logit"),
+    data   = dados,
+    method = "REML"
+  )
+
+  edf_val   <- summary(m_temp)$s.table[1, "edf"]
+  res_p     <- residuals(m_temp, type = "pearson")
+  moran_val <- moran.test(res_p, lw)$estimate["Moran I statistic"]
+
+  termos <- predict(m_temp, newdata = grid, type = "terms")
+  z_pred <- abs(as.numeric(termos[, ncol(termos)]))
+  z_pred[mascara_fora] <- NA
+
+  z_max_global <- max(z_max_global, max(z_pred, na.rm = TRUE))
+
+  resultados[[i]] <- list(
+    k     = k_atual,
+    edf   = edf_val,
+    moran = moran_val,
+    z_mat = matrix(z_pred, nrow = length(lat_seq), ncol = length(lon_seq), byrow = TRUE)
+  )
+}
+
+#plot
+plots <- list()
+anotacoes <- list()
+
+pos_x <- c(0.23, 0.71, 0.23, 0.71)
+pos_y <- c(0.99, 0.99, 0.49, 0.49)
+
+camera_zoom <- list(
+  eye    = list(x = 1.05, y = -1.05, z = 0.62),
+  center = list(x = 0.02, y = 0.02, z = -0.08)
+)
+
+for (i in seq_along(resultados)) {
+  res <- resultados[[i]]
+  scene_name <- ifelse(i == 1, "scene", paste0("scene", i))
+
+  plots[[i]] <- plot_ly(
+    x          = ~lon_seq,
+    y          = ~lat_seq,
+    z          = res$z_mat,
+    type       = "surface",
+    colorscale = "Viridis",
+    cmin       = 0,
+    cmax       = z_max_global,
+    showscale  = (i == 4),
+    colorbar   = list(
+      title     = list(text = "|Efeito|\n(logit)", font = list(size = 15)),
+      tickfont  = list(size = 13),
+      len       = 0.75,
+      thickness = 22,
+      x         = 0.94,
+      y         = 0.50
+    ),
+    scene      = scene_name
+  )
+
+  anotacoes[[i]] <- list(
+    text      = sprintf("<b>K = %d</b> (edf = %.1f | I = %.4f)", res$k, res$edf, res$moran),
+    x         = pos_x[i],
+    y         = pos_y[i],
+    xref      = "paper",
+    yref      = "paper",
+    xanchor   = "center",
+    yanchor   = "top",
+    showarrow = FALSE,
+    font      = list(size = 17, color = "#111111")
+  )
+}
+
+eixo_x <- list(title = list(text = "Lon", font = list(size = 13)), tickfont = list(size = 11), nticks = 5)
+eixo_y <- list(title = list(text = "Lat", font = list(size = 13)), tickfont = list(size = 11), nticks = 5)
+eixo_z <- list(title = list(text = "|Efeito|", font = list(size = 13)), tickfont = list(size = 11), range = c(0, z_max_global), nticks = 4)
+proporcao <- list(x = 1.05, y = 1.05, z = 0.58)
+
+fig <- subplot(plots[[1]], plots[[2]], plots[[3]], plots[[4]], nrows = 2) %>%
+  layout(
+    width       = 1400,
+    height      = 780,
+    margin      = list(l = 0, r = 0, t = 15, b = 0),
+    annotations = anotacoes,
+    scene  = list(domain = list(x = c(0.00, 0.46), y = c(0.50, 0.98)), camera = camera_zoom,
+                  xaxis = eixo_x, yaxis = eixo_y, zaxis = eixo_z, aspectratio = proporcao),
+    scene2 = list(domain = list(x = c(0.48, 0.94), y = c(0.50, 0.98)), camera = camera_zoom,
+                  xaxis = eixo_x, yaxis = eixo_y, zaxis = eixo_z, aspectratio = proporcao),
+    scene3 = list(domain = list(x = c(0.00, 0.46), y = c(0.00, 0.48)), camera = camera_zoom,
+                  xaxis = eixo_x, yaxis = eixo_y, zaxis = eixo_z, aspectratio = proporcao),
+    scene4 = list(domain = list(x = c(0.48, 0.94), y = c(0.00, 0.48)), camera = camera_zoom,
+                  xaxis = eixo_x, yaxis = eixo_y, zaxis = eixo_z, aspectratio = proporcao)
+  )
+
+fig
+```
+
+```{r superficie-gam, message=FALSE, warning=FALSE, fig.align="center"}
+library(plotly)
+
+#GAM selecionado (K = 50)
+lon_seq <- seq(min(dados$longitude), max(dados$longitude), length.out = 80)
+lat_seq <- seq(min(dados$latitude), max(dados$latitude), length.out = 80)
+grid <- expand.grid(longitude = lon_seq, latitude = lat_seq)
+
+grid$Renda_Media_Mensal <- median(dados$Renda_Media_Mensal, na.rm = TRUE)
+grid$Idade_Mediana      <- median(dados$Idade_Mediana, na.rm = TRUE)
+grid$Anos_Estudo_Medio  <- median(dados$Anos_Estudo_Medio, na.rm = TRUE)
+
+termos <- predict(m_gam, newdata = grid, type = "terms")
+z_pred <- abs(as.numeric(termos[, ncol(termos)]))
+
+dist_grade <- apply(grid[, c("longitude", "latitude")], 1, function(pt) {
+  min((dados$longitude - pt[1])^2 + (dados$latitude - pt[2])^2)
+})
+z_pred[sqrt(dist_grade) > 2] <- NA
+
+z_mat <- matrix(z_pred, nrow = length(lat_seq), ncol = length(lon_seq), byrow = TRUE)
+
+#Plota superfície 3D
+plot_ly(
+  x = ~lon_seq,
+  y = ~lat_seq,
+  z = ~z_mat,
+  type = "surface",
+  colorscale = "Viridis",
+  colorbar = list(title = "|Efeito| (logit)"),
+  hovertemplate = paste(
+    "<b>Longitude:</b> %{x:.2f}<br>",
+    "<b>Latitude:</b> %{y:.2f}<br>",
+    "<b>Magnitude |Efeito|:</b> %{z:.3f}<extra></extra>"
+  )
+) %>%
+  layout(
+    title = "Magnitude do Efeito Espacial Estimado via GAM",
+    scene = list(
+      xaxis = list(title = "Longitude"),
+      yaxis = list(title = "Latitude"),
+      zaxis = list(title = "|Efeito Espacial| (logit)"),
+      aspectratio = list(x = 1, y = 1, z = 0.5)
+    )
+  )
+```
+
+```{r painel-3d, message=FALSE, warning=FALSE, fig.align="center"}
+library(sf)
+library(dplyr)
+library(plotly)
+library(decido)
+library(viridisLite)
+
+#efeitos estimados das dummies por macrorregião
+coefs <- coef(m_dummies)
+efeitos_reg <- data.frame(
+  Regiao = c("Centro-Oeste", "Norte", "Nordeste", "Sudeste", "Sul"),
+  coef_orig = c(
+    0,
+    as.numeric(coefs["factor(Regiao)Norte"]),
+    as.numeric(coefs["factor(Regiao)Nordeste"]),
+    as.numeric(coefs["factor(Regiao)Sudeste"]),
+    as.numeric(coefs["factor(Regiao)Sul"])
+  ),
+  stringsAsFactors = FALSE
+) %>% mutate(coef_mod = abs(coef_orig))
+
+#polígonos aproximados das macrorregiões
+pts_sf <- st_as_sf(dados, coords = c("longitude", "latitude"), crs = 4674)
+regioes_sf <- pts_sf %>%
+  group_by(Regiao) %>%
+  summarise(geometry = st_combine(geometry), .groups = "drop") %>%
+  mutate(geometry = st_concave_hull(geometry, ratio = 0.35)) %>%
+  left_join(efeitos_reg, by = "Regiao")
+
+lon_seq <- seq(min(dados$longitude), max(dados$longitude), length.out = 80)
+lat_seq <- seq(min(dados$latitude), max(dados$latitude), length.out = 80)
+grid <- expand.grid(longitude = lon_seq, latitude = lat_seq)
+
+grid$Renda_Media_Mensal <- median(dados$Renda_Media_Mensal, na.rm = TRUE)
+grid$Idade_Mediana      <- median(dados$Idade_Mediana, na.rm = TRUE)
+grid$Anos_Estudo_Medio  <- median(dados$Anos_Estudo_Medio, na.rm = TRUE)
+
+termos <- predict(m_gam, newdata = grid, type = "terms")
+z_gam <- abs(as.numeric(termos[, ncol(termos)]))
+
+dist_grade <- apply(grid[, c("longitude", "latitude")], 1, function(pt) {
+  min((dados$longitude - pt[1])^2 + (dados$latitude - pt[2])^2)
+})
+z_gam[sqrt(dist_grade) > 2.8] <- NA
+z_mat_gam <- matrix(z_gam, nrow = length(lat_seq), ncol = length(lon_seq), byrow = TRUE)
+
+z_max_global <- max(c(max(z_gam, na.rm = TRUE), max(regioes_sf$coef_mod)))
+
+pal_viridis <- viridisLite::viridis(100)
+fig_esq <- plot_ly(scene = "scene")
+
+for (r in 1:nrow(regioes_sf)) {
+  altura <- regioes_sf$coef_mod[r]
+  z_topo <- ifelse(altura < 1e-6, 0.005, altura)
+  cor_atual <- pal_viridis[pmax(1, round((altura / z_max_global) * 100))]
+
+  polys <- st_cast(st_geometry(regioes_sf[r, ]), "POLYGON")
+  for (p in polys) {
+    coords <- st_coordinates(p)
+    anel <- coords[coords[, "L1"] == 1, c("X", "Y")]
+    anel <- anel[-nrow(anel), , drop = FALSE]
+    n <- nrow(anel)
+    if (n < 3) next
+
+    vx <- c(anel[, 1], anel[, 1])
+    vy <- c(anel[, 2], anel[, 2])
+    vz <- c(rep(0, n), rep(z_topo, n))
+
+    i_idx <- c(); j_idx <- c(); k_idx <- c()
+    for (idx in 1:n) {
+      prox <- ifelse(idx == n, 1, idx + 1)
+      b1 <- idx - 1; b2 <- prox - 1; t1 <- n + idx - 1; t2 <- n + prox - 1
+      i_idx <- c(i_idx, b1, b1); j_idx <- c(j_idx, b2, t2); k_idx <- c(k_idx, t2, t1)
+    }
+    m_tri <- matrix(decido::earcut(anel), nrow = 3)
+    for (col_t in 1:ncol(m_tri)) {
+      v1 <- m_tri[1, col_t] - 1; v2 <- m_tri[2, col_t] - 1; v3 <- m_tri[3, col_t] - 1
+      i_idx <- c(i_idx, n + v1, v3); j_idx <- c(j_idx, n + v2, v2); k_idx <- c(k_idx, n + v3, v1)
+    }
+
+    fig_esq <- fig_esq %>% add_trace(
+      type = "mesh3d", scene = "scene",
+      x = vx, y = vy, z = vz, i = i_idx, j = j_idx, k = k_idx,
+      facecolor = rep(cor_atual, length(i_idx)), flatshading = TRUE, opacity = 0.95,
+      hoverinfo = "text",
+      text = sprintf("<b>%s</b><br>|Coef|: %.4f (Orig: %+.4f)", regioes_sf$Regiao[r], altura, regioes_sf$coef_orig[r]),
+      showlegend = FALSE
+    )
+  }
+}
+
+#superfície 3D para o modelo GAM 
+fig_dir <- plot_ly(scene = "scene2") %>%
+  add_trace(
+    x = ~lon_seq, y = ~lat_seq, z = ~z_mat_gam,
+    type = "surface", scene = "scene2",
+    colorscale = "Viridis",
+    cmin = 0, cmax = z_max_global,
+    colorbar = list(title = "|Efeito| (logit)", len = 0.7),
+    hovertemplate = "<b>Lon:</b> %{x:.2f}<br><b>Lat:</b> %{y:.2f}<br><b>|f(lon,lat)|:</b> %{z:.3f}<extra></extra>"
+  )
+
+#Combina os dois gráficos 3D lado a lado
+camera_padrao <- list(eye = list(x = -1.4, y = -1.6, z = 1.1))
+eixo_z_padrao <- list(title = "|Efeito| (logit)", range = c(0, z_max_global))
+
+subplot(fig_esq, fig_dir) %>%
+  layout(
+    title = "Visualização de Ambas alternativas para Depêndencia Espacial",
+    scene = list(
+      domain = list(x = c(0.0, 0.48), y = c(0, 1)),
+      xaxis = list(title = "Longitude"), yaxis = list(title = "Latitude"),
+      zaxis = eixo_z_padrao, camera = camera_padrao,
+      aspectratio = list(x = 1, y = 1, z = 0.55)
+    ),
+    scene2 = list(
+      domain = list(x = c(0.52, 1.0), y = c(0, 1)),
+      xaxis = list(title = "Longitude"), yaxis = list(title = "Latitude"),
+      zaxis = eixo_z_padrao, camera = camera_padrao,
+      aspectratio = list(x = 1, y = 1, z = 0.55)
+    ),
+    annotations = list(
+      list(x = 0.22, y = 0.96, text = "<b>Modelo com Dummies</b>", showarrow = FALSE, xref = "paper", yref = "paper"),
+      list(x = 0.78, y = 0.96, text = "<b>Modelo GAM </b>", showarrow = FALSE, xref = "paper", yref = "paper")
+    )
+  )
+```
+
+```{r moran-comparacao, message=FALSE, warning=FALSE}
+#I de Moran dos resíduos nos três modelos (sem padronização devido a dificuldade de obter a matriz hat(H) do GAM)
+res_dummies <- residuals(m_dummies, type = "pearson")
+res_gam     <- residuals(m_gam, type = "pearson")
+
+moran_base    <- moran.test(res_base, pesos_espaciais)
+moran_dummies <- moran.test(res_dummies, pesos_espaciais)
+moran_gam     <- moran.test(res_gam, pesos_espaciais)
+
+I_base    <- as.numeric(moran_base$estimate[1])
+I_dummies <- as.numeric(moran_dummies$estimate[1])
+I_gam     <- as.numeric(moran_gam$estimate[1])
+
+p_base    <- moran_base$p.value
+p_dummies <- moran_dummies$p.value
+p_gam     <- moran_gam$p.value
+
+cat(sprintf("I de Moran - Base    : %.4f (p-valor: %g)\n", I_base, p_base))
+cat(sprintf("I de Moran - Dummies : %.4f (p-valor: %g)\n", I_dummies, p_dummies))
+cat(sprintf("I de Moran - GAM     : %.4f (p-valor: %g)\n", I_gam, p_gam))
+```
+
+```{r aic-bic, message=FALSE, warning=FALSE}
+#AIC e BIC entre Dummies de Macrorregião e GAM Espacial
+modelos <- list(
+  "Dummies de Macrorregião" = m_dummies,
+  "GAM Espacial (K = 50)"   = m_gam
+)
+
+tab_ic <- data.frame(
+  Modelo = names(modelos),
+  gl     = sapply(modelos, function(m) attr(logLik(m), "df")),
+  logLik = sapply(modelos, function(m) as.numeric(logLik(m))),
+  AIC    = sapply(modelos, AIC),
+  BIC    = sapply(modelos, BIC),
+  row.names = NULL
+)
+tab_ic$dAIC <- tab_ic$AIC - min(tab_ic$AIC)
+tab_ic$dBIC <- tab_ic$BIC - min(tab_ic$BIC)
+
+knitr::kable(tab_ic, digits = 2,
+             caption = "AIC e BIC dos modelos com controle geográfico.")
+```
+
+# 11 Comparação entre o Modelo de Referência e o GAM Espacial
+
+## 11.1 Adequação dos resíduos
+
+```{r cmp-residuos, message=FALSE, warning=FALSE}
+library(car)
+library(knitr)
+
+#função de cálculo dos resíduos Beta
+preds_cmp <- c("Renda_Media_Mensal", "Idade_Mediana", "Anos_Estudo_Medio")
+passo_cmp <- c(Renda_Media_Mensal = 1000, Idade_Mediana = 1, Anos_Estudo_Medio = 1)
+y_cmp     <- dados$Taxa_Informalidade
+
+resid_beta <- function(y, mu, phi) {
+  list(quantilico = qnorm(pbeta(y, mu * phi, (1 - mu) * phi)),
+       pearson    = (y - mu) / sqrt(mu * (1 - mu) / (1 + phi)))
+}
+
+#médias e precisões ajustadas
+mu_ref_cmp  <- as.numeric(predict(m_base, type = "response"))
+phi_ref_cmp <- as.numeric(predict(m_base, type = "precision"))
+mu_gam_cmp  <- as.numeric(fitted(m_gam))
+phi_gam_cmp <- m_gam$family$getTheta(TRUE)
+
+r_ref <- resid_beta(y_cmp, mu_ref_cmp, phi_ref_cmp)
+r_gam <- resid_beta(y_cmp, mu_gam_cmp, phi_gam_cmp)
+```
+
+```{r cmp-graficos, message=FALSE, warning=FALSE, fig.width=10, fig.height=8, fig.align="center"}
+#resíduos quantílicos e de Pearson
+plot_res <- function(mu, r, titulo, ylab) {
+  plot(mu, r, pch = 16, cex = 0.4, col = rgb(0, 0, 0, 0.35),
+       xlab = expression(hat(mu)), ylab = ylab, main = titulo)
+  abline(h = 0)
+  abline(h = c(-2, 2), lty = 2, col = "orange")
+  abline(h = c(-3, 3), lty = 3, col = "red")
+}
+
+par(mfrow = c(2, 2))
+plot_res(mu_ref_cmp, r_ref$quantilico, "Beta (φ variável): quantílico", "Resíduo quantílico")
+plot_res(mu_ref_cmp, r_ref$pearson,    "Beta (φ variável): Pearson",    "Resíduo de Pearson")
+plot_res(mu_gam_cmp, r_gam$quantilico, "GAM espacial: quantílico",      "Resíduo quantílico")
+plot_res(mu_gam_cmp, r_gam$pearson,    "GAM espacial: Pearson",         "Resíduo de Pearson")
+par(mfrow = c(1, 1))
+```
+
+```{r cmp-fora, message=FALSE, warning=FALSE}
+#proporção de resíduos fora de [-2, 2] e |r| > 3
+conta <- function(r, nome_mod, nome_res) {
+  data.frame(Modelo = nome_mod, Residuo = nome_res,
+             `Fora de [-2, 2]`   = sum(abs(r) > 2),
+             `% fora de [-2, 2]` = round(100 * mean(abs(r) > 2), 2),
+             `Outliers |r| > 3`  = sum(abs(r) > 3),
+             `% outliers`        = round(100 * mean(abs(r) > 3), 2),
+             check.names = FALSE)
+}
+
+tab_fora <- rbind(
+  conta(r_ref$quantilico, "Beta (φ variável)", "Quantílico"),
+  conta(r_ref$pearson,    "Beta (φ variável)", "Pearson"),
+  conta(r_gam$quantilico, "GAM espacial",      "Quantílico"),
+  conta(r_gam$pearson,    "GAM espacial",      "Pearson")
+)
+kable(tab_fora, caption = "Observações fora dos limites de referência.")
+```
+
+```{r cmp-ks, message=FALSE, warning=FALSE}
+#Aplica teste KS contra N(0,1) para os resíduos quantílicos
+ks_ref <- ks.test(r_ref$quantilico, "pnorm")
+ks_gam <- ks.test(r_gam$quantilico, "pnorm")
+
+tab_ks <- data.frame(
+  Modelo  = c("Beta (φ variável)", "GAM espacial"),
+  D       = c(unname(ks_ref$statistic), unname(ks_gam$statistic)),
+  `p-valor` = c(ks_ref$p.value, ks_gam$p.value),
+  check.names = FALSE
+)
+kable(tab_ks, digits = 4, caption = "Teste de Kolmogorov-Smirnov para os resíduos quantílicos (N(0,1)).")
+```
+
+```{r cmp-residuos-ocupados, message=FALSE, warning=FALSE, fig.width=10, fig.height=4.5, fig.align="center"}
+#magnitude dos resíduos quantílicos vs log(Total de ocupados)
+lo_cmp <- dados$log_ocupados
+a_ref  <- abs(r_ref$quantilico)
+a_gam  <- abs(r_gam$quantilico)
+ylim_cmp <- range(c(a_ref, a_gam))
+
+par(mfrow = c(1, 2))
+for (m in list(list(a_ref, "Beta (φ variável)"), list(a_gam, "GAM espacial"))) {
+  plot(lo_cmp, m[[1]], pch = 16, cex = 0.4, col = rgb(0, 0, 0, 0.3), ylim = ylim_cmp,
+       xlab = "log(Total de ocupados)", ylab = "|Resíduo quantílico|", main = m[[2]])
+  lines(lowess(lo_cmp, m[[1]]), col = "red", lwd = 2)
+  abline(h = c(2, 3), lty = c(2, 3), col = c("orange", "red"))
+}
+par(mfrow = c(1, 1))
+```
+
+```{r cmp-tendencia, message=FALSE, warning=FALSE, fig.width=7, fig.height=4.5, fig.align="center"}
+#curvas LOWESS dos resíduos absolutos em função do tamanho da cidade
+l_ref <- lowess(lo_cmp, a_ref)
+l_gam <- lowess(lo_cmp, a_gam)
+
+plot(l_ref, type = "l", lwd = 3, col = "black",
+     ylim = range(c(l_ref$y, l_gam$y, sqrt(2 / pi))),
+     xlab = "log(Total de ocupados)", ylab = "|Resíduo quantílico| suavizado",
+     main = "Tendência suavizada dos resíduos")
+lines(l_gam, lwd = 3, col = "red")
+abline(h = sqrt(2 / pi), lty = 2)
+legend("topright", legend = c("Beta (φ variável)", "GAM espacial", "Esperado sob N(0,1)"),
+       col = c("black", "red", "black"), lwd = c(3, 3, 1), lty = c(1, 1, 2), bty = "n")
+```
+
+## 11.2 Estimativas dos parâmetros
+
+```{r cmp-parametros, message=FALSE, warning=FALSE}
+#coeficientes, OR e IC95% para Beta e GAM
+coefs_ref <- summary(m_base)$coefficients$mean[preds_cmp, , drop = FALSE]
+coefs_gam <- summary(m_gam)$p.table[preds_cmp, , drop = FALSE]
+
+monta <- function(cf, sufixo) {
+  est <- cf[, "Estimate"]; ep <- cf[, "Std. Error"]; inc <- passo_cmp[preds_cmp]
+  out <- data.frame(
+    beta    = est,
+    ep      = ep,
+    or      = exp(est * inc),
+    ic_inf  = exp((est - 1.96 * ep) * inc),
+    ic_sup  = exp((est + 1.96 * ep) * inc),
+    var_pct = 100 * (exp(est * inc) - 1)
+  )
+  names(out) <- paste0(names(out), "_", sufixo)
+  out
+}
+
+tab_par <- data.frame(Variavel = preds_cmp, Incremento = passo_cmp[preds_cmp],
+                      monta(coefs_ref, "ref"), monta(coefs_gam, "gam"),
+                      row.names = NULL)
+
+#tabela final de comparação
+fmt <- function(x, d = 3) formatC(x, format = "f", digits = d)
+tab_show <- data.frame(
+  Variável   = preds_cmp,
+  Incremento = passo_cmp[preds_cmp],
+  `β (Beta)` = fmt(tab_par$beta_ref, 5),
+  `β (GAM)`  = fmt(tab_par$beta_gam, 5),
+  `OR (Beta)` = fmt(tab_par$or_ref),
+  `IC95% OR (Beta)` = paste0("[", fmt(tab_par$ic_inf_ref), "; ", fmt(tab_par$ic_sup_ref), "]"),
+  `OR (GAM)`  = fmt(tab_par$or_gam),
+  `IC95% OR (GAM)`  = paste0("[", fmt(tab_par$ic_inf_gam), "; ", fmt(tab_par$ic_sup_gam), "]"),
+  `Variação % chance (Beta)` = fmt(tab_par$var_pct_ref, 1),
+  `Variação % chance (GAM)`  = fmt(tab_par$var_pct_gam, 1),
+  check.names = FALSE, row.names = NULL
+)
+kable(tab_show, caption = "Parâmetros do submodelo da média: Beta (φ variável) vs. GAM espacial.")
+```
+
+## 11.3 Colinearidade
+
+```{r cmp-vif, message=FALSE, warning=FALSE}
+#VIF linear (Beta) e generalizado (GAM + termo espacial)
+f_mu_cmp <- paste("Taxa_Informalidade ~", paste(preds_cmp, collapse = " + "))
+lm_aux   <- lm(as.formula(f_mu_cmp), data = dados)
+vif_ref  <- car::vif(lm_aux)
+
+vif_cov_gam <- sapply(preds_cmp, function(j) {
+  outras <- setdiff(preds_cmp, j)
+  f <- as.formula(paste0(j, " ~ ", paste(outras, collapse = " + "),
+                         " + s(longitude, latitude, bs = 'tp', k = 50)"))
+  m <- gam(f, data = dados, method = "REML")
+  1 / (1 - (1 - m$deviance / m$null.deviance))
+})
+termos_gam <- predict(m_gam, type = "terms")
+sup_gam    <- termos_gam[, grep("^s\\(", colnames(termos_gam))]
+r2_s       <- summary(lm(sup_gam ~ ., data = dados[preds_cmp]))$r.squared
+vif_sup    <- 1 / (1 - r2_s)
+
+tab_vif <- data.frame(
+  Termo = c(preds_cmp, "s(longitude, latitude)"),
+  `VIF Beta (φ variável)` = c(as.numeric(vif_ref), NA),
+  `VIF GAM espacial`      = c(as.numeric(vif_cov_gam), vif_sup),
+  check.names = FALSE
+)
+kable(tab_vif, digits = 3, caption = "VIF por termo.")
+```
+
+## 11.4 Validação Cruzada
+
+```{r cv-10folds, message = FALSE, warning = FALSE}
+library(betareg)
+library(mgcv)
+
+#partição aleatória em 10 folds
+set.seed(2026)
+n <- nrow(dados)
+K <- 10
+folds_10 <- sample(rep(1:K, length.out = n))
+
+pred_base_10 <- numeric(n)
+pred_gam_10  <- numeric(n)
+
+#validação cruzada 10-folds para ambos os modelos
+for (k in 1:K) {
+  idx_treino <- which(folds_10 != k)
+  idx_teste  <- which(folds_10 == k)
+
+  treino <- dados[idx_treino, ]
+  teste  <- dados[idx_teste, ]
+
+  fit_base <- betareg(
+    Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio | log_ocupados,
+    data = treino, link = "logit"
+  )
+  pred_base_10[idx_teste] <- predict(fit_base, newdata = teste, type = "response")
+
+  fit_gam <- gam(
+    Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio + s(longitude, latitude, k = 50),
+    family = betar(link = "logit"),
+    method = "REML",
+    data = treino
+  )
+  pred_gam_10[idx_teste] <- as.numeric(predict(fit_gam, newdata = teste, type = "response"))
+}
+
+#MAE e RMSE fora da amostra
+calc_metricas <- function(y_real, y_pred) {
+  c(
+    MAE  = mean(abs(y_real - y_pred), na.rm = TRUE),
+    RMSE = sqrt(mean((y_real - y_pred)^2, na.rm = TRUE))
+  )
+}
+
+y_obs <- dados$Taxa_Informalidade
+
+res_cv10 <- rbind(
+  "Modelo Base (Sem Espaço)"   = calc_metricas(y_obs, pred_base_10),
+  "Modelo GAM Espacial (2D)"   = calc_metricas(y_obs, pred_gam_10)
+)
+
+cat("VALIDAÇÃO CRUZADA 10-FOLDS PADRÃO\n")
+print(round(res_cv10, 5))
+```
+
+```{r cv-estados, message = FALSE, warning = FALSE}
+library(betareg)
+library(mgcv)
+
+#encontrando as cidades
+cols_27 <- names(dados)[sapply(dados, function(x) length(unique(x)) == 27)]
+
+if (length(cols_27) > 0) {
+  uf_vetor <- as.character(dados[[cols_27[1]]])
+  fonte_uf <- sprintf("coluna '%s'", cols_27[1])
+} else {
+  col_ibge <- grep("ibge|muni|cod", names(dados), ignore.case = TRUE, value = TRUE)[1]
+  if (is.na(col_ibge)) {
+    stop("erro.")
+  }
+  uf_vetor <- substr(as.character(dados[[col_ibge]]), 1, 2)
+  fonte_uf <- sprintf("2 primeiros dígitos de '%s'", col_ibge)
+}
+
+estados <- unique(uf_vetor)
+n <- nrow(dados)
+
+pred_base_uf <- numeric(n)
+pred_gam_uf  <- numeric(n)
+
+#validação cruzada espacial deixando cada UF de fora (27 folds)
+for (uf_atual in estados) {
+  idx_treino <- which(uf_vetor != uf_atual)
+  idx_teste  <- which(uf_vetor == uf_atual)
+
+  treino <- dados[idx_treino, ]
+  teste  <- dados[idx_teste, ]
+
+  fit_base <- betareg(
+    Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio | log_ocupados,
+    data = treino, link = "logit"
+  )
+  pred_base_uf[idx_teste] <- predict(fit_base, newdata = teste, type = "response")
+
+  fit_gam <- gam(
+    Taxa_Informalidade ~ Renda_Media_Mensal + Idade_Mediana + Anos_Estudo_Medio + s(longitude, latitude, k = 50),
+    family = betar(link = "logit"),
+    method = "REML",
+    data = treino
+  )
+  pred_gam_uf[idx_teste] <- as.numeric(predict(fit_gam, newdata = teste, type = "response"))
+}
+
+#MAE e RMSE na validação por estado
+calc_metricas <- function(y_real, y_pred) {
+  c(
+    MAE  = mean(abs(y_real - y_pred), na.rm = TRUE),
+    RMSE = sqrt(mean((y_real - y_pred)^2, na.rm = TRUE))
+  )
+}
+
+y_obs <- dados$Taxa_Informalidade
+
+res_cv_uf <- rbind(
+  "Modelo Base (Sem Espaço)" = calc_metricas(y_obs, pred_base_uf),
+  "Modelo GAM Espacial (2D)" = calc_metricas(y_obs, pred_gam_uf)
+)
+
+cat("VALIDAÇÃO CRUZADA POR ESTADO\n")
+print(round(res_cv_uf, 5))
+```
+
+```{r mapa-mae-estados, message=FALSE, warning=FALSE, fig.width=10, fig.height=5, fig.align="center"}
+#Pacotes para o gráfico
+if (!requireNamespace("rnaturalearthhires", quietly = TRUE)) {
+  install.packages(
+    "rnaturalearthhires",
+    repos = "https://ropensci.r-universe.dev",
+    type = "binary"
+  )
+}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(rnaturalearth)
+
+#MAE por UF para ambos os modelos
+df_erros_uf <- data.frame(
+  uf_id     = as.character(uf_vetor),
+  y_real    = dados$Taxa_Informalidade,
+  pred_base = pred_base_uf,
+  pred_gam  = pred_gam_uf
+) %>%
+  group_by(uf_id) %>%
+  summarise(
+    MAE_Base = mean(abs(y_real - pred_base)),
+    MAE_GAM  = mean(abs(y_real - pred_gam)),
+    .groups  = "drop"
+  )
+
+#malha estadual do Brasil
+estados_sf <- ne_states(country = "brazil", returnclass = "sf") %>%
+  mutate(abbrev_state = sub("^BR-", "", iso_3166_2))
+
+codigos_ibge <- c(
+  "11"="RO", "12"="AC", "13"="AM", "14"="RR", "15"="PA", "16"="AP", "17"="TO",
+  "21"="MA", "22"="PI", "23"="CE", "24"="RN", "25"="PB", "26"="PE", "27"="AL", "28"="SE", "29"="BA",
+  "31"="MG", "32"="ES", "33"="RJ", "35"="SP",
+  "41"="PR", "42"="SC", "43"="RS",
+  "50"="MS", "51"="MT", "52"="GO", "53"="DF"
+)
+
+if (!all(is.element(df_erros_uf$uf_id, estados_sf$abbrev_state))) {
+  df_erros_uf$uf_id <- codigos_ibge[df_erros_uf$uf_id]
+}
+
+mapa_dados <- left_join(estados_sf, df_erros_uf, by = c("abbrev_state" = "uf_id"))
+
+#mapas lado a lado
+mapa_dados %>%
+  pivot_longer(c(MAE_Base, MAE_GAM), names_to = "Modelo", values_to = "MAE") %>%
+  mutate(Modelo = ifelse(Modelo == "MAE_Base", "Modelo de Referência", "Modelo GAM Espacial")) %>%
+  ggplot() +
+  geom_sf(aes(fill = MAE), color = "white", linewidth = 0.25) +
+  coord_sf(xlim = c(-74, -34), ylim = c(-34, 5.5)) +
+  facet_wrap(~ Modelo) +
+  scale_fill_distiller(palette = "YlOrRd", direction = 1, name = "MAE") +
+  theme_void() +
+  theme(strip.text = element_text(face = "bold", size = 11))
+```
+
+# Reprodutibilidade
+
+```{r reprodutibilidade, message=FALSE, warning=FALSE}
+pacotes_usados <- c(
+  "betareg", "mgcv", "spdep", "sf", "statmod", "car", "knitr",
+  "dplyr", "tidyr", "ggplot2", "plotly", "decido", "viridisLite",
+  "rnaturalearth", "rnaturalearthhires"
+)
+
+versoes <- data.frame(
+  Pacote = pacotes_usados,
+  Versao = sapply(pacotes_usados, function(p) {
+    if (requireNamespace(p, quietly = TRUE)) as.character(packageVersion(p)) else NA_character_
+  }),
+  row.names = NULL
+)
+knitr::kable(versoes, caption = "Versões dos pacotes utilizados.")
+
+cat("\nSemente (validação cruzada 10-folds): set.seed(2026)\n\n")
+sessionInfo()
+```
